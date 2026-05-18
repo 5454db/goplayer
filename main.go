@@ -1,10 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"fmt"
-	"image"
-	"image/color"
-	"math"
+	"io"
+	"net/http"
 	"net/url"
 	"os"
 	"strings"
@@ -13,10 +13,7 @@ import (
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/app"
-	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
-	"fyne.io/fyne/v2/dialog"
-	"fyne.io/fyne/v2/storage"
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 
@@ -24,825 +21,289 @@ import (
 	"github.com/gopxl/beep/effects"
 	"github.com/gopxl/beep/mp3"
 	"github.com/gopxl/beep/speaker"
+	"github.com/ncruces/zenity" // YEREL DIALOG KÜTÜPHANESİ
 )
 
-// Özel Tema Tanımlamaları
-type CustomTheme struct {
-	isDark bool
+// Equalizer yapısı 5 bant ekolayzır için
+type Equalizer struct {
+	Bass    float64 // 60 Hz
+	LowMid  float64 // 250 Hz
+	Mid     float64 // 1 kHz
+	HighMid float64 // 4 kHz
+	Treble  float64 // 16 kHz
 }
 
-func (m *CustomTheme) Color(name fyne.ThemeColorName, variant fyne.ThemeVariant) color.Color {
-	if m.isDark {
-		return theme.DarkTheme().Color(name, theme.VariantDark)
+// Player yapısı tüm durumu kontrol eder
+type Player struct {
+	window       fyne.Window
+	ctrl         *beep.Ctrl
+	volume       *effects.Volume
+	streamer     beep.StreamSeekCloser
+	playing      bool
+	mu           sync.Mutex
+	statusLabel  *widget.Label
+	playBtn      *widget.Button
+	playlist     []string
+	playlistUI   *widget.List
+	equalizer    *Equalizer
+	volumeSlider *widget.Slider
+}
+
+// loadMedia hem yerel dosyaları hem de URL'leri açar
+func (p *Player) loadMedia(path string) {
+	p.mu.Lock()
+	if p.streamer != nil {
+		p.streamer.Close()
 	}
-	return theme.LightTheme().Color(name, theme.VariantLight)
-}
+	p.mu.Unlock()
 
-func (m *CustomTheme) Font(style fyne.TextStyle) fyne.Resource {
-	return theme.DefaultTheme().Font(style)
-}
+	var reader io.ReadCloser
+	var err error
 
-func (m *CustomTheme) Size(name fyne.ThemeSizeName) float32 {
-	return theme.DefaultTheme().Size(name)
-}
-
-func (m *CustomTheme) Icon(name fyne.ThemeIconName) fyne.Resource {
-	return theme.DefaultTheme().Icon(name)
-}
-
-// Döngü Modları
-type LoopMode int
-
-const (
-	NoLoop LoopMode = iota
-	RepeatTrack
-	RepeatPlaylist
-)
-
-// Görselleştirme Modları
-type VisualizerMode string
-
-const (
-	VisNone VisualizerMode = "Kapalı"
-	VisBars VisualizerMode = "CAVA Spektrum"
-	VisWave VisualizerMode = "Dalga Formu"
-)
-
-// Optimize Edilmiş Ekolayzır Filtresi
-type EQFilter struct {
-	beep.Streamer
-	mu           sync.RWMutex
-	bassFactor   float64
-	midFactor    float64
-	trebleFactor float64
-
-	yL1, yL2 [3]float64
-	yR1, yR2 [3]float64
-}
-
-func (eq *EQFilter) SetGains(bassDb, midDb, trebleDb float64) {
-	eq.mu.Lock()
-	eq.bassFactor = math.Pow(10, bassDb/20.0)
-	eq.midFactor = math.Pow(10, midDb/20.0)
-	eq.trebleFactor = math.Pow(10, trebleDb/20.0)
-	eq.mu.Unlock()
-}
-
-func (eq *EQFilter) Stream(samples [][2]float64) (n int, ok bool) {
-	n, ok = eq.Streamer.Stream(samples)
-	if n == 0 {
-		return n, ok
-	}
-
-	eq.mu.RLock()
-	bG := eq.bassFactor
-	mG := eq.midFactor
-	tG := eq.trebleFactor
-	eq.mu.RUnlock()
-
-	for i := 0; i < n; i++ {
-		inL := samples[i][0]
-		lowL := 0.05*inL + 0.95*eq.yL1[0]
-		eq.yL1[0] = lowL
-
-		highL := inL - (0.3*inL + 0.7*eq.yL1[2])
-		eq.yL1[2] = highL
-		midL := inL - lowL - highL
-
-		outL := (lowL * bG) + (midL * mG) + (highL * tG)
-		if outL > 1.0 { outL = 1.0 } else if outL < -1.0 { outL = -1.0 }
-		samples[i][0] = outL
-
-		inR := samples[i][1]
-		lowR := 0.05*inR + 0.95*eq.yR1[0]
-		eq.yR1[0] = lowR
-
-		highR := inR - (0.3*inR + 0.7*eq.yR1[2])
-		eq.yR1[2] = highR
-		midR := inR - lowR - highR
-
-		outR := (lowR * bG) + (midR * mG) + (highR * tG)
-		if outR > 1.0 { outR = 1.0 } else if outR < -1.0 { outR = -1.0 }
-		samples[i][1] = outR
-	}
-	return n, ok
-}
-
-// Görselleştirici için Ses Yakalayıcı
-type VisualizerStreamer struct {
-	Streamer beep.Streamer
-	Mutex    sync.Mutex
-	Left     float64
-	Right    float64
-	History  []float64
-}
-
-func (vs *VisualizerStreamer) Stream(samples [][2]float64) (n int, ok bool) {
-	n, ok = vs.Streamer.Stream(samples)
-	if n > 0 {
-		vs.Mutex.Lock()
-		vs.Left = samples[0][0]
-		vs.Right = samples[0][1]
-
-		for i := 0; i < n; i++ {
-			avg := (samples[i][0] + samples[i][1]) / 2.0
-			vs.History = append(vs.History, avg)
-			if len(vs.History) > 120 {
-				vs.History = vs.History[1:]
-			}
+	// URL kontrolü
+	if strings.HasPrefix(path, "http") {
+		p.statusLabel.SetText("Medya indiriliyor, lütfen bekleyin...")
+		resp, err := http.Get(path)
+		if err != nil {
+			p.statusLabel.SetText("Bağlantı Hatası: " + err.Error())
+			return
 		}
-		vs.Mutex.Unlock()
-	}
-	return n, ok
-}
+		defer resp.Body.Close()
 
-func (vs *VisualizerStreamer) Err() error {
-	return vs.Streamer.Err()
-}
-
-// Özel Grafik Çizici Eleman
-type RenderWidget struct {
-	widget.BaseWidget
-	leftVal  float32
-	rightVal float32
-	history  []float64
-}
-
-func NewRenderWidget() *RenderWidget {
-	rw := &RenderWidget{}
-	rw.ExtendBaseWidget(rw)
-	return rw
-}
-
-func (rw *RenderWidget) CreateRenderer() fyne.WidgetRenderer {
-	raster := canvas.NewRaster(rw.draw)
-	return &renderWidgetRenderer{raster: raster, w: rw}
-}
-
-func (rw *RenderWidget) draw(w, h int) image.Image {
-	img := image.NewRGBA(image.Rect(0, 0, w, h))
-
-	if visMode == VisNone || !playing {
-		return img
-	}
-
-	if visMode == VisBars {
-		const numBars = 20
-		barWidth := w / (numBars*2 + 1)
-
-		for i := 0; i < numBars; i++ {
-			factor := math.Sin(float64(i)/float64(numBars)*math.Pi) * 0.95
-			valL := int(rw.leftVal * float32(factor) * float32(h))
-			valR := int(rw.rightVal * float32(factor) * float32(h))
-
-			if valL < 6 { valL = 6 }
-			if valR < 6 { valR = 6 }
-			if valL > h { valL = h }
-			if valR > h { valR = h }
-
-			colorL := color.RGBA{R: uint8(100 + (i * 7)), G: uint8(220 - (i * 7)), B: 150, A: 255}
-			xLStart := i * barWidth * 2
-			for x := xLStart; x < xLStart+barWidth; x++ {
-				for y := h - valL; y < h; y++ {
-					if x < w && y < h && y >= 0 {
-						img.SetRGBA(x, y, colorL)
-					}
-				}
-			}
-
-			colorR := color.RGBA{R: uint8(80 + (i * 8)), G: 130, B: uint8(230 - (i * 8)), A: 255}
-			xRStart := w - (i+1)*barWidth*2
-			for x := xRStart; x < xRStart+barWidth; x++ {
-				for y := h - valR; y < h; y++ {
-					if x < w && y < h && y >= 0 {
-						img.SetRGBA(x, y, colorR)
-					}
-				}
-			}
+		data, err := io.ReadAll(resp.Body)
+		if err != nil {
+			p.statusLabel.SetText("Yükleme Hatası: " + err.Error())
+			return
 		}
-	} else if visMode == VisWave {
-		centerY := h / 2
-		numPoints := len(rw.history)
-		if numPoints > 1 {
-			stepX := float64(w) / float64(numPoints-1)
-			waveColor := color.RGBA{R: 0, G: 240, B: 240, A: 255}
-
-			for i := 0; i < numPoints-1; i++ {
-				x1 := int(float64(i) * stepX)
-				x2 := int(float64(i+1) * stepX)
-				y1 := centerY + int(rw.history[i]*float64(centerY))
-				y2 := centerY + int(rw.history[i+1]*float64(centerY))
-
-				drawLine(img, x1, y1, x2, y2, waveColor, w, h)
-			}
+		reader = io.NopCloser(bytes.NewReader(data))
+	} else {
+		// Yerel dosya kontrolü
+		reader, err = os.Open(path)
+		if err != nil {
+			p.statusLabel.SetText("Dosya Hatası: " + err.Error())
+			return
 		}
 	}
 
-	return img
-}
-
-func drawLine(img *image.RGBA, x0, y0, x1, y1 int, col color.RGBA, w, h int) {
-	dx := abs(x1 - x0)
-	dy := abs(y1 - y0)
-	sx, sy := 1, 1
-	if x0 >= x1 { sx = -1 }
-	if y0 >= y1 { sy = -1 }
-	err := dx - dy
-
-	for {
-		if x0 >= 0 && x0 < w && y0 >= 0 && y0 < h {
-			img.SetRGBA(x0, y0, col)
-			if y0+1 < h { img.SetRGBA(x0, y0+1, col) }
-			if y0-1 >= 0 { img.SetRGBA(x0, y0-1, col) }
-		}
-		if x0 == x1 && y0 == y1 { break }
-		e2 := 2 * err
-		if e2 > -dy {
-			err -= dy
-			x0 += sx
-		}
-		if e2 < dx {
-			err += dx
-			y0 += sy
-		}
+	s, format, err := mp3.Decode(reader)
+	if err != nil {
+		p.statusLabel.SetText("MP3 Formatı Geçersiz")
+		reader.Close()
+		return
 	}
+
+	p.mu.Lock()
+	p.streamer = s
+
+	var resampled beep.Streamer = s
+	if format.SampleRate != 44100 {
+		resampled = beep.Resample(2, format.SampleRate, 44100, s)
+	}
+
+	p.ctrl = &beep.Ctrl{Streamer: resampled, Paused: false}
+	p.volume = &effects.Volume{Streamer: p.ctrl, Base: 2, Volume: p.volumeSlider.Value - 1}
+
+	speaker.Clear()
+	speaker.Play(p.volume)
+	p.playing = true
+	p.mu.Unlock()
+
+	p.statusLabel.SetText("Oynatılıyor: " + getFileName(path))
+	p.playBtn.SetIcon(theme.MediaPauseIcon())
+	p.playBtn.Enable()
 }
 
-func abs(x int) int {
-	if x < 0 { return -x }
-	return x
-}
-
-type renderWidgetRenderer struct {
-	raster *canvas.Raster
-	w      *RenderWidget
-}
-
-func (r *renderWidgetRenderer) Destroy() {}
-func (r *renderWidgetRenderer) Layout(size fyne.Size) {
-	r.raster.Resize(size)
-}
-func (r *renderWidgetRenderer) MinSize() fyne.Size {
-	return fyne.NewSize(100, 80)
-}
-func (r *renderWidgetRenderer) Objects() []fyne.CanvasObject {
-	return []fyne.CanvasObject{r.raster}
-}
-func (r *renderWidgetRenderer) Refresh() {
-	r.raster.Refresh()
-}
-
-// Global Değişkenler
-var (
-	globalApp        fyne.App
-	ctrl             *beep.Ctrl
-	volume           *effects.Volume
-	pan              *effects.Pan
-	eqChain          *EQFilter
-	playing          bool
-	currentFile      *os.File
-	streamer         beep.StreamSeekCloser
-	formatSampleRate beep.SampleRate
-		statusLabel      *widget.Label
-		playBtn          *widget.Button
-		volSlider        *widget.Slider
-		panSlider        *widget.Slider
-
-		// Timeline (Zaman Çizgisi) Elemanları
-		timeSlider   *widget.Slider
-		timeLabel    *widget.Label
-		isSeeking    bool
-		totalSeconds int
-
-		// Görselleştirici Değişkenleri
-		visStreamer   *VisualizerStreamer
-		visWidget     *RenderWidget
-		visualizerBox *fyne.Container
-		visMode       VisualizerMode = VisBars
-
-		// EQ Slaytları ve Etiketleri
-		bassSlider   *widget.Slider
-		midSlider    *widget.Slider
-		trebleSlider *widget.Slider
-		bassLabel    *widget.Label
-		midLabel     *widget.Label
-		trebleLabel  *widget.Label
-
-		// Oynatma Listesi ve Geçmiş Veri Yapıları
-		playlist        []string
-		playHistory     []string
-		playlistUI      *widget.List
-		historyUI       *widget.List
-		currentTrackIdx int = -1
-
-		currentLoopMode LoopMode = NoLoop
-		loopBtn         *widget.Button
-
-		playerMutex sync.Mutex
-)
-
-func formatTime(seconds int) string {
-	minutes := seconds / 60
-	secs := seconds % 60
-	return fmt.Sprintf("%02d:%02d", minutes, secs)
-}
-
-func getFileName(filePath string) string {
-	parts := strings.Split(filePath, "/")
+func getFileName(path string) string {
+	if u, err := url.Parse(path); err == nil && u.Scheme != "" {
+		parts := strings.Split(u.Path, "/")
+		return parts[len(parts)-1]
+	}
+	parts := strings.Split(path, string(os.PathSeparator))
 	return parts[len(parts)-1]
 }
 
-// Şarkı yükleme ve oynatma
-func loadAndPlay(filePath string) {
-	statusLabel.SetText("Şarkı yükleniyor...")
-	statusLabel.Refresh()
-
-	for i, path := range playlist {
-		if path == filePath {
-			currentTrackIdx = i
-			break
-		}
+// createEqualizerUI ekolayzır arayüzünü oluşturur
+func (p *Player) createEqualizerUI() fyne.CanvasObject {
+	p.equalizer = &Equalizer{
+		Bass:    0,
+		LowMid:  0,
+		Mid:     0,
+		HighMid: 0,
+		Treble:  0,
 	}
 
-	go func() {
-		playerMutex.Lock()
+	bassSlider := widget.NewSlider(-12, 12)
+	bassSlider.Step = 0.1
+	bassLabel := widget.NewLabel("Bass (60 Hz): 0")
+	bassSlider.OnChanged = func(f float64) {
+		p.mu.Lock()
+		p.equalizer.Bass = f
+		p.mu.Unlock()
+		bassLabel.SetText(fmt.Sprintf("Bass (60 Hz): %.1f", f))
+	}
 
-		if streamer != nil {
-			streamer.Close()
-			streamer = nil
-		}
-		if currentFile != nil {
-			currentFile.Close()
-			currentFile = nil
-		}
+	lowMidSlider := widget.NewSlider(-12, 12)
+	lowMidSlider.Step = 0.1
+	lowMidLabel := widget.NewLabel("Alçak Orta (250 Hz): 0")
+	lowMidSlider.OnChanged = func(f float64) {
+		p.mu.Lock()
+		p.equalizer.LowMid = f
+		p.mu.Unlock()
+		lowMidLabel.SetText(fmt.Sprintf("Alçak Orta (250 Hz): %.1f", f))
+	}
 
-		f, err := os.Open(filePath)
-		if err != nil {
-			playerMutex.Unlock()
-			fyne.DoAndWait(func() {
-				statusLabel.SetText("Hata: Dosya açılamadı!")
-				statusLabel.Refresh()
-			})
-			return
-		}
-		currentFile = f
+	midSlider := widget.NewSlider(-12, 12)
+	midSlider.Step = 0.1
+	midLabel := widget.NewLabel("Orta (1 kHz): 0")
+	midSlider.OnChanged = func(f float64) {
+		p.mu.Lock()
+		p.equalizer.Mid = f
+		p.mu.Unlock()
+		midLabel.SetText(fmt.Sprintf("Orta (1 kHz): %.1f", f))
+	}
 
-		var format beep.Format
-		streamer, format, err = mp3.Decode(f)
-		if err != nil {
-			f.Close()
-			currentFile = nil
-			playerMutex.Unlock()
-			fyne.DoAndWait(func() {
-				statusLabel.SetText("Hata: MP3 çözülemedi!")
-				statusLabel.Refresh()
-			})
-			return
-		}
+	highMidSlider := widget.NewSlider(-12, 12)
+	highMidSlider.Step = 0.1
+	highMidLabel := widget.NewLabel("Yüksek Orta (4 kHz): 0")
+	highMidSlider.OnChanged = func(f float64) {
+		p.mu.Lock()
+		p.equalizer.HighMid = f
+		p.mu.Unlock()
+		highMidLabel.SetText(fmt.Sprintf("Yüksek Orta (4 kHz): %.1f", f))
+	}
 
-		formatSampleRate = format.SampleRate
-			resampled := beep.Resample(4, format.SampleRate, 44100, streamer)
+	trebleSlider := widget.NewSlider(-12, 12)
+	trebleSlider.Step = 0.1
+	trebleLabel := widget.NewLabel("Tiz (16 kHz): 0")
+	trebleSlider.OnChanged = func(f float64) {
+		p.mu.Lock()
+		p.equalizer.Treble = f
+		p.mu.Unlock()
+		trebleLabel.SetText(fmt.Sprintf("Tiz (16 kHz): %.1f", f))
+	}
 
-			// Ekolayzır
-			eqChain = &EQFilter{
-				Streamer: resampled,
-			}
-			eqChain.SetGains(bassSlider.Value, midSlider.Value, trebleSlider.Value)
-
-			// Görselleştirici
-			visStreamer = &VisualizerStreamer{
-				Streamer: eqChain,
-				History:  make([]float64, 120),
-			}
-
-			ctrl = &beep.Ctrl{Streamer: visStreamer, Paused: false}
-			pan = &effects.Pan{Streamer: ctrl, Pan: panSlider.Value}
-			volume = &effects.Volume{Streamer: pan, Base: 2, Volume: volSlider.Value}
-
-			totalSecs := streamer.Len() / int(format.SampleRate)
-			totalSeconds = totalSecs
-
-			speaker.Clear()
-			speaker.Play(volume)
-
-			playing = true
-			playerMutex.Unlock()
-
-			fyne.DoAndWait(func() {
-				fileName := getFileName(filePath)
-				statusLabel.SetText(fmt.Sprintf("Oynatılıyor: %s", fileName))
-				statusLabel.Refresh()
-
-				timeSlider.Max = float64(totalSecs)
-				timeSlider.SetValue(0)
-				timeSlider.Enable()
-
-				playBtn.SetText("Duraklat")
-				playBtn.SetIcon(theme.MediaPauseIcon())
-				playBtn.Enable()
-				playBtn.Refresh()
-
-				currentTime := time.Now().Format("15:04:05")
-				historyItem := fmt.Sprintf("[%s] %s", currentTime, fileName)
-				playHistory = append([]string{historyItem}, playHistory...)
-				historyUI.Refresh()
-			})
-	}()
+	return widget.NewCard("EKOLAYZİR", "", container.NewVBox(
+		bassLabel, bassSlider,
+		lowMidLabel, lowMidSlider,
+		midLabel, midSlider,
+		highMidLabel, highMidSlider,
+		trebleLabel, trebleSlider,
+	))
 }
 
-// Track Monitor - Hafifletilmiş Zaman Akışı
-func trackMonitor() {
-	for {
-		time.Sleep(400 * time.Millisecond) // CPU yükünü daha da azaltmak için saniyede sadece ~2.5 kez çalışır
-
-		playerMutex.Lock()
-		if streamer != nil && ctrl != nil && playing {
-			pos := streamer.Position()
-			currSec := pos / int(formatSampleRate)
-
-			if !isSeeking {
-				fyne.DoAndWait(func() {
-					timeSlider.SetValue(float64(currSec))
-					timeLabel.SetText(fmt.Sprintf("%s / %s", formatTime(currSec), formatTime(totalSeconds)))
-				})
-			}
-
-			if pos >= streamer.Len() {
-				playerMutex.Unlock()
-
-				switch currentLoopMode {
-					case RepeatTrack:
-						if currentTrackIdx >= 0 && currentTrackIdx < len(playlist) {
-							loadAndPlay(playlist[currentTrackIdx])
-						}
-					case RepeatPlaylist:
-						if len(playlist) > 0 {
-							nextIdx := (currentTrackIdx + 1) % len(playlist)
-							loadAndPlay(playlist[nextIdx])
-						}
-					case NoLoop:
-						if len(playlist) > 0 && currentTrackIdx+1 < len(playlist) {
-							loadAndPlay(playlist[currentTrackIdx+1])
-						} else {
-							playing = false
-							fyne.DoAndWait(func() {
-								playBtn.SetText("Oynat")
-								playBtn.SetIcon(theme.MediaPlayIcon())
-								playBtn.Refresh()
-								timeSlider.SetValue(0)
-								timeSlider.Disable()
-								statusLabel.SetText("Çalma listesi tamamlandı.")
-								statusLabel.Refresh()
-							})
-						}
-				}
-				continue
-			}
+// createVolumeUI ses seviyesi kontrolü için UI oluşturur
+func (p *Player) createVolumeUI() fyne.CanvasObject {
+	p.volumeSlider = widget.NewSlider(0, 2)
+	p.volumeSlider.Step = 0.05
+	p.volumeSlider.Value = 1
+	volumeLabel := widget.NewLabel("Ses: 1.00")
+	p.volumeSlider.OnChanged = func(f float64) {
+		p.mu.Lock()
+		if p.volume != nil {
+			p.volume.Volume = f - 1
 		}
-		playerMutex.Unlock()
-	}
-}
-
-// Görselleştirici güncelleme döngüsü
-func visualizerUpdateLoop() {
-	ticker := time.NewTicker(24 * time.Millisecond) // 40 FPS hızına düşürerek CPU ve Ekran Kartı yükünü azalttık
-	for range ticker.C {
-		if !playing || visStreamer == nil || visMode == VisNone {
-			continue
-		}
-
-		visStreamer.Mutex.Lock()
-		left := float32(math.Abs(visStreamer.Left))
-		right := float32(math.Abs(visStreamer.Right))
-
-		historyCopy := make([]float64, len(visStreamer.History))
-		copy(historyCopy, visStreamer.History)
-		visStreamer.Mutex.Unlock()
-
-		fyne.DoAndWait(func() {
-			visWidget.leftVal = left
-			visWidget.rightVal = right
-			visWidget.history = historyCopy
-			visWidget.Refresh()
-		})
-	}
-}
-
-func seekToSecond(second int) {
-	playerMutex.Lock()
-	defer playerMutex.Unlock()
-
-	if streamer == nil || ctrl == nil {
-		return
+		p.mu.Unlock()
+		volumeLabel.SetText(fmt.Sprintf("Ses: %.2f", f))
 	}
 
-	targetSample := int(formatSampleRate) * second
-	if targetSample < 0 {
-		targetSample = 0
-	} else if targetSample > streamer.Len() {
-		targetSample = streamer.Len()
-	}
-
-	speaker.Lock()
-	err := streamer.Seek(targetSample)
-	speaker.Unlock()
-
-	if err != nil {
-		fmt.Println("Sarma hatası:", err)
-	}
-}
-
-func seekSeconds(seconds int) {
-	playerMutex.Lock()
-	if streamer == nil || ctrl == nil {
-		playerMutex.Unlock()
-		return
-	}
-	currentPos := streamer.Position()
-	playerMutex.Unlock()
-
-	targetSec := (currentPos / int(formatSampleRate)) + seconds
-	seekToSecond(targetSec)
-}
-
-func addToPlaylist(filePath string) {
-	exists := false
-	for _, item := range playlist {
-		if item == filePath {
-			exists = true
-			break
-		}
-	}
-	if !exists {
-		playlist = append(playlist, filePath)
-		playlistUI.Refresh()
-	}
+	return container.NewVBox(
+		volumeLabel,
+		p.volumeSlider,
+	)
 }
 
 func main() {
-	globalApp = app.NewWithID("com.cengaver.goplayer")
-	myWindow := globalApp.NewWindow("Go Pro Media Player")
-	myWindow.Resize(fyne.NewSize(1000, 750))
+	myApp := app.NewWithID("com.mustafa.goplayer")
+	myWindow := myApp.NewWindow("Go Pro Player")
+	myWindow.Resize(fyne.NewSize(1000, 700))
 
-	darkTheme := &CustomTheme{isDark: true}
-	lightTheme := &CustomTheme{isDark: false}
-	globalApp.Settings().SetTheme(darkTheme)
-
-	// --- KRİTİK: SES KARTI BUFFER BOYUTUNU GENİŞLETTİK ---
-	// Tampon boyutu time.Second/10 (100ms) iken time.Second/4 (250ms) yapıldı.
-	// Bu, uygulamanın çökmesini (Underrun Crash) %100 oranında engeller.
 	sr := beep.SampleRate(44100)
-	err := speaker.Init(sr, sr.N(time.Second/4))
+	err := speaker.Init(sr, sr.N(time.Second/10))
 	if err != nil {
-		fmt.Println("Ses kartı başlatılamadı:", err)
+		fmt.Printf("Ses kartı başlatılamadı: %v\n", err)
 	}
 
-	visWidget = NewRenderWidget()
+	p := &Player{window: myWindow}
+	p.statusLabel = widget.NewLabel("Bir müzik kaynağı seçin...")
 
-	// --- Timeline (Zaman Çizgisi) Elemanları ---
-	timeSlider = widget.NewSlider(0, 100)
-	timeSlider.Disable()
-	timeSlider.OnChanged = func(val float64) {
-		isSeeking = true
-	}
-	timeSlider.OnChangeEnded = func(val float64) {
-		seekToSecond(int(val))
-		isSeeking = false
-	}
-	timeLabel = widget.NewLabel("00:00 / 00:00")
+	volumeUI := p.createVolumeUI()
 
-	// --- SÜRGÜ DEBOUNCING YAPISI (Arayüz yormaz) ---
-	bassLabel = widget.NewLabel("80 Hz (Bas): 0.0 dB")
-	bassSlider = widget.NewSlider(-10, 10)
-	bassSlider.SetValue(0)
-	bassSlider.OnChanged = func(val float64) {
-		bassLabel.SetText(fmt.Sprintf("80 Hz (Bas): %.1f dB", val))
-	}
-	bassSlider.OnChangeEnded = func(val float64) {
-		if eqChain != nil {
-			eqChain.SetGains(val, midSlider.Value, trebleSlider.Value)
-		}
-	}
-
-	midLabel = widget.NewLabel("1 kHz (Mid): 0.0 dB")
-	midSlider = widget.NewSlider(-10, 10)
-	midSlider.SetValue(0)
-	midSlider.OnChanged = func(val float64) {
-		midLabel.SetText(fmt.Sprintf("1 kHz (Mid): %.1f dB", val))
-	}
-	midSlider.OnChangeEnded = func(val float64) {
-		if eqChain != nil {
-			eqChain.SetGains(bassSlider.Value, val, trebleSlider.Value)
-		}
-	}
-
-	trebleLabel = widget.NewLabel("10 kHz (Tiz): 0.0 dB")
-	trebleSlider = widget.NewSlider(-10, 10)
-	trebleSlider.SetValue(0)
-	trebleSlider.OnChanged = func(val float64) {
-		trebleLabel.SetText(fmt.Sprintf("10 kHz (Tiz): %.1f dB", val))
-	}
-	trebleSlider.OnChangeEnded = func(val float64) {
-		if eqChain != nil {
-			eqChain.SetGains(bassSlider.Value, midSlider.Value, val)
-		}
-	}
-
-	go trackMonitor()
-	go visualizerUpdateLoop()
-
-	playlistLabel := widget.NewLabelWithStyle("Oynatma Listesi", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
-	playlistUI = widget.NewList(
-		func() int { return len(playlist) },
-				    func() fyne.CanvasObject { return widget.NewLabel("Şarkı Şablonu") },
-				    func(id widget.ListItemID, o fyne.CanvasObject) {
-					    o.(*widget.Label).SetText(getFileName(playlist[id]))
-				    },
-	)
-	playlistUI.OnSelected = func(id widget.ListItemID) {
-		loadAndPlay(playlist[id])
-	}
-
-	historyLabel := widget.NewLabelWithStyle("Oynatma Geçmişi", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
-	historyUI = widget.NewList(
-		func() int { return len(playHistory) },
-				   func() fyne.CanvasObject { return widget.NewLabel("Geçmiş Şablonu") },
-				   func(id widget.ListItemID, o fyne.CanvasObject) {
-					   o.(*widget.Label).SetText(playHistory[id])
-				   },
-	)
-
-	visualizerBox = container.NewStack(visWidget)
-	visualizerBox.Hide()
-
-	visSelect := widget.NewSelect([]string{"Kapalı", "CAVA Spektrum", "Dalga Formu"}, func(selected string) {
-		visMode = VisualizerMode(selected)
-		if visMode == VisNone {
-			visualizerBox.Hide()
-		} else {
-			visualizerBox.Show()
+	p.playBtn = widget.NewButtonWithIcon("Oynat", theme.MediaPlayIcon(), func() {
+		if p.ctrl != nil {
+			p.mu.Lock()
+			p.ctrl.Paused = !p.ctrl.Paused
+			p.playing = !p.ctrl.Paused
+			p.mu.Unlock()
+			if p.playing {
+				p.playBtn.SetIcon(theme.MediaPauseIcon())
+			} else {
+				p.playBtn.SetIcon(theme.MediaPlayIcon())
+			}
 		}
 	})
-	visSelect.SetSelected("Kapalı") // KRİTİK: İlk açılışta çökmeyi önlemek için kapalı başlıyoruz!
+	p.playBtn.Disable()
 
-	statusLabel = widget.NewLabel("Bir MP3 sürükleyin veya dosya seçin...")
-	statusLabel.Wrapping = fyne.TextWrapWord
+	urlEntry := widget.NewEntry()
+	urlEntry.SetPlaceHolder("Buraya MP3 URL'si yapıştırın...")
 
-	playBtn = widget.NewButtonWithIcon("Oynat", theme.MediaPlayIcon(), nil)
-	playBtn.Disable()
-
-	rewindBtn := widget.NewButtonWithIcon("", theme.MediaFastRewindIcon(), func() {
-		seekSeconds(-10)
-	})
-	fastForwardBtn := widget.NewButtonWithIcon("", theme.MediaFastForwardIcon(), func() {
-		seekSeconds(10)
+	urlBtn := widget.NewButton("URL'den Oynat", func() {
+		if urlEntry.Text != "" {
+			go p.loadMedia(urlEntry.Text)
+		}
 	})
 
-	loopBtn = widget.NewButtonWithIcon("Döngü: Yok", theme.ViewRefreshIcon(), func() {
-		switch currentLoopMode {
-			case NoLoop:
-				currentLoopMode = RepeatTrack
-				loopBtn.SetText("Döngü: Tek Şarkı")
-			case RepeatTrack:
-				currentLoopMode = RepeatPlaylist
-				loopBtn.SetText("Döngü: Liste")
-			case RepeatPlaylist:
-				currentLoopMode = NoLoop
-				loopBtn.SetText("Döngü: Yok")
-		}
-		loopBtn.Refresh()
-	})
-
-	volSlider = widget.NewSlider(-5, 2)
-	volSlider.SetValue(0)
-	volSlider.OnChanged = func(val float64) {
-		if volume != nil {
-			volume.Volume = val
-		}
-	}
-
-	panSlider = widget.NewSlider(-1, 1)
-	panSlider.SetValue(0)
-	panSlider.OnChanged = func(val float64) {
-		if pan != nil {
-			pan.Pan = val
-		}
-	}
-
-	equalizerContainer := container.NewGridWithColumns(3,
-							   container.NewVBox(bassLabel, bassSlider),
-							   container.NewVBox(midLabel, midSlider),
-							   container.NewVBox(trebleLabel, trebleSlider),
-	)
-
-	openFileBtn := widget.NewButtonWithIcon("Müzik Ekle", theme.FolderOpenIcon(), func() {
-		fileDialog := dialog.NewFileOpen(func(reader fyne.URIReadCloser, err error) {
+	// OPTİMİZASYON: DEĞİŞİKLİK BURADA. Masaüstü ortamının (KDE/GNOME vb.) kendi yerel penceresini açar.
+	fileBtn := widget.NewButtonWithIcon("Dosya Seç", theme.FileIcon(), func() {
+		// Dialog ana pencereyi dondurmasın diye ayrı bir goroutine'de çalıştırıyoruz
+		go func() {
+			path, err := zenity.SelectFile(
+				zenity.Title("Bir MP3 Dosyası Seçin"),
+						       zenity.FileFilter{
+							       Name:     "MP3 Ses Dosyaları (*.mp3)",
+						       Patterns: []string{"*.mp3"},
+						       },
+			)
 			if err != nil {
-				dialog.ShowError(err, myWindow)
+				// Kullanıcı pencereyi kapattıysa veya iptal ettiyse sessizce çık
 				return
 			}
-			if reader == nil {
-				return
-			}
-			defer reader.Close()
 
-			filePath := reader.URI().Path()
-			addToPlaylist(filePath)
-			loadAndPlay(filePath)
-		}, myWindow)
+			p.mu.Lock()
+			p.playlist = append(p.playlist, path)
+			p.mu.Unlock()
 
-		fileDialog.SetFilter(storage.NewExtensionFileFilter([]string{".mp3"}))
-		fileDialog.Show()
+			p.playlistUI.Refresh()
+			p.loadMedia(path)
+		}()
 	})
 
-	myWindow.SetOnDropped(func(pos fyne.Position, uris []fyne.URI) {
-		if len(uris) == 0 {
-			return
-		}
-		var firstPlayedPath string
-		for _, uri := range uris {
-			uriPath := uri.Path()
-			decodedPath, err := url.PathUnescape(uriPath)
-			if err == nil {
-				uriPath = decodedPath
-			}
-			if strings.HasSuffix(strings.ToLower(uriPath), ".mp3") {
-				addToPlaylist(uriPath)
-				if firstPlayedPath == "" {
-					firstPlayedPath = uriPath
-				}
-			}
-		}
-		if firstPlayedPath != "" {
-			loadAndPlay(firstPlayedPath)
-		}
-	})
-
-	playBtn.OnTapped = func() {
-		if ctrl == nil {
-			return
-		}
-		ctrl.Paused = !ctrl.Paused
-		playing = !ctrl.Paused
-
-		if playing {
-			playBtn.SetText("Duraklat")
-			playBtn.SetIcon(theme.MediaPauseIcon())
-		} else {
-			playBtn.SetText("Oynat")
-			playBtn.SetIcon(theme.MediaPlayIcon())
-		}
-		playBtn.Refresh()
+	p.playlistUI = widget.NewList(
+		func() int { return len(p.playlist) },
+				      func() fyne.CanvasObject { return widget.NewLabel("Şarkı Adı") },
+				      func(id widget.ListItemID, o fyne.CanvasObject) {
+					      o.(*widget.Label).SetText(getFileName(p.playlist[id]))
+				      },
+	)
+	p.playlistUI.OnSelected = func(id widget.ListItemID) {
+		go p.loadMedia(p.playlist[id])
 	}
 
-	themeSelect := widget.NewSelect([]string{"Koyu Tema", "Açık Tema"}, func(selected string) {
-		if selected == "Koyu Tema" {
-			globalApp.Settings().SetTheme(darkTheme)
-		} else {
-			globalApp.Settings().SetTheme(lightTheme)
-		}
-	})
-	themeSelect.SetSelected("Koyu Tema")
-
-	playbackControls := container.NewGridWithColumns(4,
-							 rewindBtn,
-						  playBtn,
-						  fastForwardBtn,
-						  loopBtn,
+	topControls := container.NewVBox(
+		p.statusLabel,
+		container.NewBorder(nil, nil, nil, urlBtn, urlEntry),
+					 container.NewHBox(p.playBtn, fileBtn),
+					 widget.NewSeparator(),
 	)
 
-	timelineContainer := container.NewBorder(nil, nil, nil, timeLabel, timeSlider)
+	equalizerUI := p.createEqualizerUI()
 
-	controlPanel := container.NewVBox(
-		statusLabel,
-		timelineContainer,
-		playbackControls,
-		widget.NewLabelWithStyle("Ekolayzır (EQ) Frekans Ayarları", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
-					  equalizerContainer,
-				   widget.NewLabel("Ses Seviyesi"),
-					  volSlider,
-				   widget.NewLabel("Pan (Sol / Sağ)"),
-					  panSlider,
-				   widget.NewSeparator(),
+	rightPanel := container.NewVBox(
+		volumeUI,
+		equalizerUI,
 	)
 
-	listsPanel := container.NewGridWithColumns(2,
-						   container.NewBorder(playlistLabel, nil, nil, nil, playlistUI),
-						   container.NewBorder(historyLabel, nil, nil, nil, historyUI),
-	)
+	mainContent := container.NewBorder(topControls, nil, rightPanel, nil, p.playlistUI)
 
-	topSelectBar := container.NewGridWithColumns(2,
-						     container.NewHBox(widget.NewLabelWithStyle("Görselleştirici Modu:", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}), visSelect),
-						     container.NewHBox(openFileBtn, themeSelect),
-	)
-
-	topArea := container.NewVBox(
-		topSelectBar,
-		visualizerBox,
-	)
-
-	mainLayout := container.NewBorder(topArea, controlPanel, nil, nil, listsPanel)
-
-	myWindow.SetContent(mainLayout)
+	myWindow.SetContent(mainContent)
 	myWindow.ShowAndRun()
 }
