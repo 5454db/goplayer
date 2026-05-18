@@ -14,6 +14,7 @@ import (
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/app"
 	"fyne.io/fyne/v2/container"
+	"fyne.io/fyne/v2/data/binding"
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 
@@ -21,7 +22,7 @@ import (
 	"github.com/gopxl/beep/effects"
 	"github.com/gopxl/beep/mp3"
 	"github.com/gopxl/beep/speaker"
-	"github.com/ncruces/zenity" // YEREL DIALOG KÜTÜPHANESİ
+	"github.com/ncruces/zenity"
 )
 
 // Equalizer yapısı 5 bant ekolayzır için
@@ -41,15 +42,17 @@ type Player struct {
 	streamer     beep.StreamSeekCloser
 	playing      bool
 	mu           sync.Mutex
-	statusLabel  *widget.Label
+
+	// OPTİMİZASYON: Thread çökmesini engelleyen Veri Bağlayıcılar (Data Bindings)
+	statusBind   binding.String
+	playlistBind binding.StringList
+
 	playBtn      *widget.Button
-	playlist     []string
-	playlistUI   *widget.List
 	equalizer    *Equalizer
 	volumeSlider *widget.Slider
+	playlist     []string // Sadece dosya yollarını tutmak için
 }
 
-// loadMedia hem yerel dosyaları hem de URL'leri açar
 func (p *Player) loadMedia(path string) {
 	p.mu.Lock()
 	if p.streamer != nil {
@@ -62,17 +65,18 @@ func (p *Player) loadMedia(path string) {
 
 	// URL kontrolü
 	if strings.HasPrefix(path, "http") {
-		p.statusLabel.SetText("Medya indiriliyor, lütfen bekleyin...")
+		// Thread-Safe güncelleme
+		p.statusBind.Set("Medya indiriliyor, lütfen bekleyin...")
 		resp, err := http.Get(path)
 		if err != nil {
-			p.statusLabel.SetText("Bağlantı Hatası: " + err.Error())
+			p.statusBind.Set("Bağlantı Hatası: " + err.Error())
 			return
 		}
 		defer resp.Body.Close()
 
 		data, err := io.ReadAll(resp.Body)
 		if err != nil {
-			p.statusLabel.SetText("Yükleme Hatası: " + err.Error())
+			p.statusBind.Set("Yükleme Hatası: " + err.Error())
 			return
 		}
 		reader = io.NopCloser(bytes.NewReader(data))
@@ -80,14 +84,14 @@ func (p *Player) loadMedia(path string) {
 		// Yerel dosya kontrolü
 		reader, err = os.Open(path)
 		if err != nil {
-			p.statusLabel.SetText("Dosya Hatası: " + err.Error())
+			p.statusBind.Set("Dosya Hatası: " + err.Error())
 			return
 		}
 	}
 
 	s, format, err := mp3.Decode(reader)
 	if err != nil {
-		p.statusLabel.SetText("MP3 Formatı Geçersiz")
+		p.statusBind.Set("MP3 Formatı Geçersiz")
 		reader.Close()
 		return
 	}
@@ -108,9 +112,8 @@ func (p *Player) loadMedia(path string) {
 	p.playing = true
 	p.mu.Unlock()
 
-	p.statusLabel.SetText("Oynatılıyor: " + getFileName(path))
-	p.playBtn.SetIcon(theme.MediaPauseIcon())
-	p.playBtn.Enable()
+	// Thread-Safe güncelleme
+	p.statusBind.Set("Oynatılıyor: " + getFileName(path))
 }
 
 func getFileName(path string) string {
@@ -124,13 +127,7 @@ func getFileName(path string) string {
 
 // createEqualizerUI ekolayzır arayüzünü oluşturur
 func (p *Player) createEqualizerUI() fyne.CanvasObject {
-	p.equalizer = &Equalizer{
-		Bass:    0,
-		LowMid:  0,
-		Mid:     0,
-		HighMid: 0,
-		Treble:  0,
-	}
+	p.equalizer = &Equalizer{}
 
 	bassSlider := widget.NewSlider(-12, 12)
 	bassSlider.Step = 0.1
@@ -224,37 +221,43 @@ func main() {
 	}
 
 	p := &Player{window: myWindow}
-	p.statusLabel = widget.NewLabel("Bir müzik kaynağı seçin...")
+
+	// 1. STATÜ BİLGİSİ İÇİN DATA BINDING
+	p.statusBind = binding.NewString()
+	p.statusBind.Set("Bir müzik kaynağı seçin...")
+	statusLabel := widget.NewLabelWithData(p.statusBind)
 
 	volumeUI := p.createVolumeUI()
 
+	// Butonu ilk baştan etkinleştiriyoruz. Eğer ctrl boşsa tıklama hata vermez. Goroutine'den Enable/Disable atarak sistemi yormuyoruz.
 	p.playBtn = widget.NewButtonWithIcon("Oynat", theme.MediaPlayIcon(), func() {
+		p.mu.Lock()
 		if p.ctrl != nil {
-			p.mu.Lock()
 			p.ctrl.Paused = !p.ctrl.Paused
 			p.playing = !p.ctrl.Paused
-			p.mu.Unlock()
 			if p.playing {
 				p.playBtn.SetIcon(theme.MediaPauseIcon())
 			} else {
 				p.playBtn.SetIcon(theme.MediaPlayIcon())
 			}
 		}
+		p.mu.Unlock()
 	})
-	p.playBtn.Disable()
 
 	urlEntry := widget.NewEntry()
 	urlEntry.SetPlaceHolder("Buraya MP3 URL'si yapıştırın...")
 
 	urlBtn := widget.NewButton("URL'den Oynat", func() {
 		if urlEntry.Text != "" {
+			p.playBtn.SetIcon(theme.MediaPauseIcon()) // UI Thread içinde güvenli
 			go p.loadMedia(urlEntry.Text)
 		}
 	})
 
-	// OPTİMİZASYON: DEĞİŞİKLİK BURADA. Masaüstü ortamının (KDE/GNOME vb.) kendi yerel penceresini açar.
+	// 2. PLAYLIST İÇİN DATA BINDING (Refresh çökmesini engeller)
+	p.playlistBind = binding.NewStringList()
+
 	fileBtn := widget.NewButtonWithIcon("Dosya Seç", theme.FileIcon(), func() {
-		// Dialog ana pencereyi dondurmasın diye ayrı bir goroutine'de çalıştırıyoruz
 		go func() {
 			path, err := zenity.SelectFile(
 				zenity.Title("Bir MP3 Dosyası Seçin"),
@@ -263,8 +266,7 @@ func main() {
 						       Patterns: []string{"*.mp3"},
 						       },
 			)
-			if err != nil {
-				// Kullanıcı pencereyi kapattıysa veya iptal ettiyse sessizce çık
+			if err != nil || path == "" {
 				return
 			}
 
@@ -272,24 +274,28 @@ func main() {
 			p.playlist = append(p.playlist, path)
 			p.mu.Unlock()
 
-			p.playlistUI.Refresh()
+			// Goroutine içinden liste güncellemesi ancak Binding ile güvenlidir!
+			p.playlistBind.Append(getFileName(path))
+
 			p.loadMedia(path)
 		}()
 	})
 
-	p.playlistUI = widget.NewList(
-		func() int { return len(p.playlist) },
-				      func() fyne.CanvasObject { return widget.NewLabel("Şarkı Adı") },
-				      func(id widget.ListItemID, o fyne.CanvasObject) {
-					      o.(*widget.Label).SetText(getFileName(p.playlist[id]))
-				      },
+	// Data Binding destekli modern liste arayüzü
+	playlistUI := widget.NewListWithData(
+		p.playlistBind,
+		func() fyne.CanvasObject { return widget.NewLabel("Şarkı Adı") },
+					     func(i binding.DataItem, o fyne.CanvasObject) {
+						     o.(*widget.Label).Bind(i.(binding.String))
+					     },
 	)
-	p.playlistUI.OnSelected = func(id widget.ListItemID) {
+	playlistUI.OnSelected = func(id widget.ListItemID) {
+		p.playBtn.SetIcon(theme.MediaPauseIcon()) // UI Thread içinde güvenli
 		go p.loadMedia(p.playlist[id])
 	}
 
 	topControls := container.NewVBox(
-		p.statusLabel,
+		statusLabel,
 		container.NewBorder(nil, nil, nil, urlBtn, urlEntry),
 					 container.NewHBox(p.playBtn, fileBtn),
 					 widget.NewSeparator(),
@@ -302,7 +308,7 @@ func main() {
 		equalizerUI,
 	)
 
-	mainContent := container.NewBorder(topControls, nil, rightPanel, nil, p.playlistUI)
+	mainContent := container.NewBorder(topControls, nil, rightPanel, nil, playlistUI)
 
 	myWindow.SetContent(mainContent)
 	myWindow.ShowAndRun()
